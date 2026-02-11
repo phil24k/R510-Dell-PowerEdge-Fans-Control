@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+IPMI="${IPMI_BIN:-ipmitool}"
+
+# --- helpers ---
+pause(){ read -r -p "Entrée pour continuer..." _; }
+hdr(){ echo; echo "=============================="; echo "$*"; echo "=============================="; }
+die(){ echo "Erreur: $*" >&2; exit 1; }
+
+# Tes niveaux (hex)
+set_raw_hex() {
+  local hex="$1"
+  # Exemple: 0x14, 0x1e, etc.
+  $IPMI raw 0x30 0x30 0x02 0xff "$hex"
+}
+
+# Conversion % -> hex (0..100)
+pct_to_hex() {
+  local pct="$1"
+  [[ "$pct" =~ ^[0-9]+$ ]] || die "Pourcentage invalide."
+  (( pct >= 0 && pct <= 100 )) || die "Le % doit être entre 0 et 100."
+  printf '0x%02x' "$pct"
+}
+
+status() {
+  hdr "Status (fans/temps)"
+  $IPMI sensor | egrep -i 'temp|fan|rpm' || true
+  echo
+  $IPMI sdr type fan || true
+  pause
+}
+
+# AUTO: 2 variantes Dell courantes (on tente A puis B)
+auto_mode() {
+  hdr "Mode AUTO (BMC contrôle)"
+  echo "Tentative 1: ipmitool raw 0x30 0x30 0x01 0x01"
+  if $IPMI raw 0x30 0x30 0x01 0x01 2>/dev/null; then
+    echo "OK (variante 1)."
+    pause
+    return
+  fi
+  echo "Tentative 2: ipmitool raw 0x30 0x30 0x01 0x00"
+  if $IPMI raw 0x30 0x30 0x01 0x00 2>/dev/null; then
+    echo "OK (variante 2)."
+    pause
+    return
+  fi
+  echo "Auto non confirmé sur cette machine."
+  echo "➡️  Donne-moi ta commande AUTO exacte et je la remplace."
+  pause
+}
+
+manual_preset() {
+  local label="$1" hex="$2"
+  hdr "MANUEL: $label"
+  echo "Commande: ipmitool raw 0x30 0x30 0x02 0xff $hex"
+  set_raw_hex "$hex"
+  echo "OK."
+  pause
+}
+
+manual_custom() {
+  hdr "MANUEL: custom"
+  read -r -p "Pourcentage (0-100): " pct
+  local hex; hex="$(pct_to_hex "$pct")"
+  echo "Commande: ipmitool raw 0x30 0x30 0x02 0xff $hex"
+  set_raw_hex "$hex"
+  echo "OK."
+  pause
+}
+
+# “failsafe” : remet en auto après X minutes
+failsafe_timer() {
+  hdr "Failsafe: retour AUTO après X minutes"
+  read -r -p "Minutes avant retour AUTO (ex: 15): " m
+  [[ "$m" =~ ^[0-9]+$ ]] || die "Nombre invalide."
+  echo "Planifie un retour AUTO dans ${m} minute(s)..."
+  # Annule timer précédent si existant
+  ( crontab -l 2>/dev/null | grep -v "r510-fans --auto-once" ) | crontab -
+  # Ajoute un job unique via 'at' si dispo, sinon cron à la minute près
+  if command -v at >/dev/null 2>&1; then
+    echo "/usr/local/sbin/r510-fans --auto-once" | at now + "$m" minutes >/dev/null
+    echo "OK (via at)."
+  else
+    # Cron one-shot: à la prochaine minute (approx), pas parfait mais utile
+    local now_min now_hr
+    now_min=$(date +%M); now_hr=$(date +%H)
+    # On ajoute m minutes, via date
+    local run; run=$(date -d "+$m minutes" "+%M %H %d %m *")
+    ( crontab -l 2>/dev/null; echo "$run /usr/local/sbin/r510-fans --auto-once >/dev/null 2>&1" ) | crontab -
+    echo "OK (via cron)."
+  fi
+  pause
+}
+
+# Mode non-interactif (pour failsafe)
+if [[ "${1:-}" == "--auto-once" ]]; then
+  # tente auto
+  $IPMI raw 0x30 0x30 0x01 0x01 2>/dev/null || $IPMI raw 0x30 0x30 0x01 0x00 2>/dev/null || true
+  exit 0
+fi
+
+while true; do
+  hdr "R510 Fan Control"
+  echo "1) Status (fans/temps)"
+  echo "2) AUTO (BMC)"
+  echo "3) ~10%  (0x0a)  [très silencieux]"
+  echo "4) ~20%  (0x14)  [bon compromis idle]"
+  echo "5) ~30%  (0x1e)"
+  echo "6) 50%   (0x32)"
+  echo "7) Custom (0..100%)"
+  echo "8) Failsafe: retour AUTO dans X minutes"
+  echo "0) Quitter"
+  read -r -p "> " c
+  case "$c" in
+    1) status ;;
+    2) auto_mode ;;
+    3) manual_preset "~10%" "0x0a" ;;
+    4) manual_preset "~20%" "0x14" ;;
+    5) manual_preset "~30%" "0x1e" ;;
+    6) manual_preset "50%"  "0x32" ;;
+    7) manual_custom ;;
+    8) failsafe_timer ;;
+    0) exit 0 ;;
+    *) echo "Choix invalide."; pause ;;
+  esac
+done
